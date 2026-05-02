@@ -1,0 +1,11 @@
+# Live session tokens — never commit.
+.env
+
+# Temp file used during fetch.
+photos.txt
+
+# Per-run failure logs (one per person name).
+*.failed.log
+
+# Downloaded photos.
+downloads/

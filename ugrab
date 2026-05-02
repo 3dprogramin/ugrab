@@ -1,0 +1,547 @@
+#!/bin/bash
+# ugrab — ugreen media downloader
+# https://github.com/3dprogramin/ugrab
+#
+# Bulk-downloads every photo and video of a person from a UGREEN NAS
+# via face recognition. Runs interactively — no command-line args:
+#
+#   ./ugrab
+#
+# On first run, paste a "Copy as cURL" of the picture-list request
+# from your browser's DevTools Network tab. To get it: open a person
+# in UGOS Photos with DevTools open → Network tab → find the POST to
+# /ugreen/v5/photo/ai/picture/list → right-click → Copy as cURL.
+# The script extracts the auth headers + the person UUID, saves them
+# to .env, then asks for a folder name. Subsequent runs offer to
+# reuse the saved config or paste a fresh one.
+#
+# Photos land in ./downloads/<name>/, flat. Filename collisions are
+# suffixed with _1, _2, …. Copy failures are logged to
+# <name>.failed.log next to the script.
+
+# Exit immediately if any command fails (so we don't write a half file)
+set -e
+
+# === COLORS ===
+# ANSI color helpers. Disabled automatically when stdout isn't a TTY
+# so piping output to a file or another program stays clean.
+if [ -t 1 ]; then
+    C_RED=$'\e[0;31m'
+    C_GREEN=$'\e[0;32m'
+    C_YELLOW=$'\e[0;33m'
+    C_BLUE=$'\e[0;34m'
+    C_CYAN=$'\e[0;36m'
+    C_BOLD=$'\e[1m'
+    C_DIM=$'\e[2m'
+    C_RESET=$'\e[0m'
+else
+    C_RED=''; C_GREEN=''; C_YELLOW=''; C_BLUE=''; C_CYAN=''
+    C_BOLD=''; C_DIM=''; C_RESET=''
+fi
+
+# === OUTPUT HELPERS ===
+
+# Terminal width — used to truncate long in-place lines so they don't
+# wrap and break the \r overwrite.
+TERM_COLS=$(tput cols 2>/dev/null || echo 80)
+
+# State for the copy-loop status display (mutated by the loop body).
+# When FAILED > 0, the helpers draw a second in-place line below the
+# progress line with the running failure count + last-failed filename.
+FAILED=0
+LAST_FAILED=""
+
+# Render the live status block: progress on line 1, plus — if any
+# failures have occurred — a failure-counter on line 2. Leaves the
+# cursor on line 1 so the next call's \r\e[K cleanly overwrites.
+# Falls back to one line per call on non-TTY so piped output stays useful.
+in_place() {
+    if [ ! -t 1 ]; then
+        printf '%s\n' "$1"
+        return
+    fi
+    printf '\r\e[K%s' "$1"
+    if [ "$FAILED" -gt 0 ]; then
+        local fail="✗ Failed: $FAILED  | last: $LAST_FAILED"
+        if [ "${#fail}" -gt "$((TERM_COLS - 2))" ]; then
+            fail="${fail:0:$((TERM_COLS - 5))}..."
+        fi
+        printf '\n\e[K%s%s%s\e[1A' "$C_RED" "$fail" "$C_RESET"
+    fi
+}
+
+# Clear the in-place block (both lines if FAILED > 0) and emit a
+# permanent line above. The next in_place call will redraw the status
+# below. Used for collisions.
+say_over() {
+    if [ ! -t 1 ]; then
+        printf '%s\n' "$1"
+        return
+    fi
+    printf '\r\e[K'
+    if [ "$FAILED" -gt 0 ]; then
+        printf '\n\e[K\e[1A'
+    fi
+    printf '%s\n' "$1"
+}
+
+# Clear the in-place block so subsequent output starts on a fresh line.
+# Call once after the loop ends.
+finish_in_place() {
+    [ -t 1 ] || return
+    printf '\r\e[K'
+    if [ "$FAILED" -gt 0 ]; then
+        printf '\n\e[K'
+    fi
+}
+
+# Fresh terminal + banner.
+clear
+echo "${C_CYAN}╭────────────────────────────────────────╮${C_RESET}"
+echo "${C_CYAN}│${C_RESET}  ${C_BOLD}ugrab${C_RESET} • ugreen media downloader        ${C_CYAN}│${C_RESET}"
+echo "${C_CYAN}│${C_RESET}  ${C_DIM}https://github.com/3dprogramin/ugrab${C_RESET}  ${C_CYAN}│${C_RESET}"
+echo "${C_CYAN}╰────────────────────────────────────────╯${C_RESET}"
+echo ""
+
+# === AUTH SETUP ===
+# Auth lives in .env (gitignored). On first run the
+# user pastes a "Copy as cURL" from DevTools and we extract the four
+# headers + the person UUID from it. On subsequent runs we offer to
+# reuse the saved config or paste a fresh one.
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ENV_FILE="$SCRIPT_DIR/.env"
+
+# Pull a single -H 'Header-Name: value' fragment out of pasted curl text.
+# Single-quote form is what Firefox/Chrome "Copy as cURL" emits.
+extract_header() {
+    local name="$1"
+    local input="$2"
+    echo "$input" | grep -oE -- "-H '$name: [^']*'" | head -1 | sed -E "s|^-H '$name: ||; s|'\$||"
+}
+
+# Pull the person UUID from the request body (album_option.uuid).
+extract_uuid() {
+    echo "$1" | grep -oE '"uuid":"[a-f0-9-]+"' | head -1 | sed -E 's/.*"uuid":"([^"]+)".*/\1/'
+}
+
+paste_curl=true
+if [ -f "$ENV_FILE" ]; then
+    # shellcheck source=/dev/null
+    source "$ENV_FILE"
+    if [ -n "${PERSON_UUID:-}" ] && [ -n "${UG_TOKEN:-}" ]; then
+        echo "${C_GREEN}✓ Found saved config:${C_RESET}"
+        echo "  ${C_BOLD}Person UUID${C_RESET} : $PERSON_UUID"
+        echo ""
+        read -p "${C_BOLD}Use saved config (Y) or paste new curl (n)? [Y/n]${C_RESET} " ANS
+        case "$ANS" in
+            n|N|no|NO) paste_curl=true ;;
+            *) paste_curl=false ;;
+        esac
+    else
+        echo "${C_YELLOW}⚠ Saved config is incomplete — need a fresh curl.${C_RESET}"
+    fi
+else
+    echo "${C_YELLOW}⚠ No saved config — first run.${C_RESET}"
+fi
+
+if [ "$paste_curl" = "true" ]; then
+    echo ""
+    echo "${C_BOLD}Paste the curl of the picture-list request, then press Enter:${C_RESET}"
+    echo "${C_DIM}(open a person in UGOS Photos → DevTools (F12) → Network → find the${C_RESET}"
+    echo "${C_DIM} POST to /ugreen/v5/photo/ai/picture/list → right-click → Copy as cURL)${C_RESET}"
+    echo "${C_DIM}(input auto-finishes once a complete curl is detected; blank line / Ctrl+D also work)${C_RESET}"
+
+    # Some shells (fish in particular) leave bracketed-paste mode enabled
+    # at the terminal level. That wraps pastes in \e[200~ … \e[201~ markers
+    # and can swallow the trailing newline, leaving line-based reads stuck.
+    # Disable it for the duration of this input; fish will re-enable it the
+    # next time it draws its prompt.
+    if [ -t 0 ]; then
+        printf '\e[?2004l' >/dev/tty 2>/dev/null || true
+    fi
+
+    CURL_INPUT=""
+    while IFS= read -r line; do
+        case "$line" in
+            ""|done|DONE) break ;;
+        esac
+        CURL_INPUT+="$line"$'\n'
+        # Auto-finish: as soon as the four headers + UUID are all
+        # extractable, we have everything. This means the user only
+        # has to press Enter ONCE after a clean paste — no double-Enter,
+        # no Ctrl+D required for the common case.
+        if [ -n "$(extract_header 'X-Ugreen-Token' "$CURL_INPUT")" ] \
+           && [ -n "$(extract_header 'X-Ugreen-Security-Key' "$CURL_INPUT")" ] \
+           && [ -n "$(extract_header 'Client-Id' "$CURL_INPUT")" ] \
+           && [ -n "$(extract_header 'Cookie' "$CURL_INPUT")" ] \
+           && [ -n "$(extract_uuid "$CURL_INPUT")" ]; then
+            break
+        fi
+    done
+
+    # Defense in depth: strip bracketed-paste markers if any snuck in.
+    CURL_INPUT="${CURL_INPUT//$'\e[200~'/}"
+    CURL_INPUT="${CURL_INPUT//$'\e[201~'/}"
+
+    # Restore stdin from the controlling terminal in case Ctrl+D closed FD 0.
+    exec </dev/tty
+
+    UG_TOKEN=$(extract_header "X-Ugreen-Token" "$CURL_INPUT")
+    UG_SECURITY_KEY=$(extract_header "X-Ugreen-Security-Key" "$CURL_INPUT")
+    CLIENT_ID=$(extract_header "Client-Id" "$CURL_INPUT")
+    COOKIE=$(extract_header "Cookie" "$CURL_INPUT")
+    PERSON_UUID=$(extract_uuid "$CURL_INPUT")
+
+    MISSING=()
+    [ -z "$UG_TOKEN" ] && MISSING+=("X-Ugreen-Token")
+    [ -z "$UG_SECURITY_KEY" ] && MISSING+=("X-Ugreen-Security-Key")
+    [ -z "$CLIENT_ID" ] && MISSING+=("Client-Id")
+    [ -z "$COOKIE" ] && MISSING+=("Cookie")
+    [ -z "$PERSON_UUID" ] && MISSING+=("person UUID (album_option.uuid in body)")
+
+    if [ "${#MISSING[@]}" -gt 0 ]; then
+        echo ""
+        echo "${C_RED}✗ Could not extract the following from the pasted curl:${C_RESET}" >&2
+        printf "    %s\n" "${MISSING[@]}" >&2
+        echo "${C_DIM}Make sure the entire curl was pasted (Firefox/Chrome 'Copy as cURL').${C_RESET}" >&2
+        exit 1
+    fi
+
+    # Save with restricted perms so other users on the box can't read tokens.
+    {
+        echo "UG_TOKEN=\"$UG_TOKEN\""
+        echo "UG_SECURITY_KEY=\"$UG_SECURITY_KEY\""
+        echo "CLIENT_ID=\"$CLIENT_ID\""
+        echo "COOKIE=\"$COOKIE\""
+        echo "PERSON_UUID=\"$PERSON_UUID\""
+    } > "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
+
+    echo ""
+    echo "${C_GREEN}✓ Saved config to $ENV_FILE${C_RESET}"
+    echo "  ${C_BOLD}Person UUID${C_RESET} : $PERSON_UUID"
+fi
+
+# Sanity-check the values are populated by this point.
+: "${UG_TOKEN:?UG_TOKEN not set}"
+: "${UG_SECURITY_KEY:?UG_SECURITY_KEY not set}"
+: "${CLIENT_ID:?CLIENT_ID not set}"
+: "${COOKIE:?COOKIE not set}"
+: "${PERSON_UUID:?PERSON_UUID not set}"
+
+# === NAME PROMPT ===
+echo ""
+read -p "${C_BOLD}Enter a name for this download${C_RESET} ${C_DIM}(folder will be downloads/<name>/)${C_RESET}: " PERSON_NAME
+if [ -z "$PERSON_NAME" ]; then
+    echo "${C_RED}✗ Name cannot be empty.${C_RESET}" >&2
+    exit 1
+fi
+
+# === CONFIG ===
+
+# How many photos to request per page. The web UI uses 1000.
+LIMIT=1000
+
+# The Photos API endpoint. Same one the web UI hits.
+# Note: this is the v5 "ai/picture/list" endpoint — UGOS replaced the
+# old v1 figure/photos endpoint in late April 2026.
+NAS_URL="https://nas.internal:9443/ugreen/v5/photo/ai/picture/list"
+
+# Expected base path for all photos. Anything outside this path is
+# flagged as a sanity check (won't be reachable via the standard mount).
+EXPECTED_BASE="/volume1/photos"
+
+# Local mount point where /volume1/photos is accessible on this machine.
+LOCAL_MOUNT="/mnt/tmp"
+
+# NFS source on the NAS — used to (re)mount $LOCAL_MOUNT if it's not
+# already mounted when we go to copy. Read-only mount is intentional.
+NFS_SOURCE="192.168.1.250:/volume1/photos"
+
+# Output layout: every run drops its photos into ./downloads/<name>/.
+# downloads/ is shared across runs; the per-person <name>/ is wiped
+# fresh on every run.
+DOWNLOADS_DIR="$SCRIPT_DIR/downloads"
+OUTPUT_DIR="$DOWNLOADS_DIR/$PERSON_NAME"
+
+# Generic temp file used during fetch — deleted at the end of the script.
+PATHS_FILE="$SCRIPT_DIR/photos.txt"
+
+# Log file for cp failures during the copy phase. Persists after the
+# script exits so the user can diagnose; auto-deleted only if no
+# failures occurred. Format: source path, then indented error message.
+FAILED_LOG="$SCRIPT_DIR/${PERSON_NAME}.failed.log"
+
+# === SCRIPT ===
+
+# Start with an empty paths file. If a previous run left one behind, wipe it.
+> "$PATHS_FILE"
+
+# Pagination state — v5 API uses offset/limit instead of page numbers.
+OFFSET=0
+TOTAL=0
+
+echo "${C_CYAN}${C_BOLD}[+] Fetching photos for person $PERSON_UUID ($PERSON_NAME)...${C_RESET}"
+
+# Loop through pages until we get a short page (= last page) or empty.
+while true; do
+    # Make the API call.
+    # -s = silent (no progress bar)
+    # -k = ignore SSL cert errors (NAS uses self-signed cert)
+    #
+    # Body fields:
+    #   limit/offset      — pagination
+    #   sort_order/sort_by — match the web UI's defaults (0/0)
+    #   type_option       — {all:1} = include images + videos + gifs + live
+    #   range_option      — personal:1 + share:1 = include both your own
+    #                       photos and ones shared with you
+    #   advanced_option   — EXIF filters (left empty = no filter)
+    #   total:1           — ask the server to return the total count
+    #   album_option      — album_type:100 is the "person/face" album
+    #                       category; uuid is the specific person
+    # `|| CURL_EXIT=$?` captures the real exit code without tripping set -e.
+    # (Using `if ! ...` would mask $? because of the `!` inversion.)
+    CURL_EXIT=0
+    RESPONSE=$(curl -sk --max-time 30 "$NAS_URL" \
+        -X POST \
+        -H 'Content-Type: application/json' \
+        -H 'UG-Agent: PC/WEB' \
+        -H "Client-Id: $CLIENT_ID" \
+        -H 'Client-Version: 77682' \
+        -H 'X-Specify-Language: en-US' \
+        -H "X-Ugreen-Token: $UG_TOKEN" \
+        -H "X-Ugreen-Security-Key: $UG_SECURITY_KEY" \
+        -H "Cookie: $COOKIE" \
+        --data-raw "{\"limit\":$LIMIT,\"offset\":$OFFSET,\"sort_order\":0,\"sort_by\":0,\"type_option\":{\"all\":1,\"image\":0,\"video\":0,\"gif\":0,\"live\":0},\"range_option\":{\"personal\":1,\"share\":1,\"share_manage\":0,\"share_download\":0,\"share_view_only\":0},\"advanced_option\":{\"aperture\":[],\"camera\":[],\"lens\":[],\"focal\":[],\"exposure\":[],\"iso\":[]},\"total\":1,\"album_option\":{\"album_type\":100,\"uuid\":\"$PERSON_UUID\"}}" \
+        2>/dev/null) || CURL_EXIT=$?
+    if [ "$CURL_EXIT" -ne 0 ]; then
+        echo "${C_RED}✗ Could not reach $NAS_URL (curl exit $CURL_EXIT)${C_RESET}" >&2
+        case "$CURL_EXIT" in
+            6)  echo "${C_DIM}    DNS lookup failed — host can't be resolved.${C_RESET}" >&2 ;;
+            7)  echo "${C_DIM}    Connection failed — is the NAS up and on this network?${C_RESET}" >&2 ;;
+            28) echo "${C_DIM}    Timed out after 30s.${C_RESET}" >&2 ;;
+            35) echo "${C_DIM}    SSL/TLS handshake failed.${C_RESET}" >&2 ;;
+            *)  echo "${C_DIM}    See 'man curl' for exit code $CURL_EXIT.${C_RESET}" >&2 ;;
+        esac
+        exit 1
+    fi
+
+    # Empty response = server reachable but returned nothing. Usually means
+    # a 5xx with no body, a stale session that gets dropped, or similar.
+    if [ -z "$RESPONSE" ]; then
+        echo "${C_RED}✗ Empty response from $NAS_URL.${C_RESET}" >&2
+        echo "${C_DIM}    Session may have expired — run again and choose (n) to paste a fresh curl.${C_RESET}" >&2
+        exit 1
+    fi
+
+    # Validate the response is JSON before we try to walk into it.
+    # jq parse-error returns nonzero; capture it so we can show the body.
+    if ! API_CODE=$(echo "$RESPONSE" | jq -r '.code // empty' 2>/dev/null); then
+        echo "${C_RED}✗ Got a non-JSON response (server returned an error page?):${C_RESET}" >&2
+        echo "${C_DIM}    $(echo "$RESPONSE" | head -c 200)${C_RESET}" >&2
+        exit 1
+    fi
+
+    # Auth or other API failures come back as code != 200.
+    if [ -n "$API_CODE" ] && [ "$API_CODE" != "200" ]; then
+        API_MSG=$(echo "$RESPONSE" | jq -r '.msg // "<no message>"')
+        echo "${C_RED}✗ API error (code=$API_CODE): $API_MSG${C_RESET}" >&2
+        if [ "$API_CODE" = "401" ] || [ "$API_CODE" = "403" ]; then
+            echo "${C_DIM}    Tokens expired — run again and choose (n) to paste a fresh curl.${C_RESET}" >&2
+        fi
+        exit 1
+    fi
+
+    # Extract just the file_path field from each result item.
+    # jq's `?` operator handles the case where data.list is empty/null
+    # without throwing an error.
+    PATHS=$(echo "$RESPONSE" | jq -r '.data.list[]?.file_path')
+
+    # No paths returned = no more pages, we're done.
+    if [ -z "$PATHS" ]; then
+        echo "${C_DIM}No more results.${C_RESET}"
+        break
+    fi
+
+    # Append paths to the file (one per line).
+    echo "$PATHS" >> "$PATHS_FILE"
+
+    # Count how many we got this page and update running total.
+    COUNT=$(echo "$PATHS" | wc -l)
+    TOTAL=$((TOTAL + COUNT))
+
+    echo "${C_BLUE}  Offset $OFFSET: got $COUNT paths (total: $TOTAL)${C_RESET}"
+
+    # If this page returned fewer than LIMIT, it's the last page.
+    # Stop here to avoid one extra empty request.
+    if [ "$COUNT" -lt "$LIMIT" ]; then
+        break
+    fi
+
+    # Advance the window by LIMIT for the next page.
+    OFFSET=$((OFFSET + LIMIT))
+done
+
+echo ""
+echo "${C_GREEN}✓ Done. $TOTAL paths fetched.${C_RESET}"
+
+# === SANITY CHECK ===
+# Look for any paths that don't start with the expected base directory.
+# These are photos that live somewhere else on the NAS and won't be
+# reachable when we mount $EXPECTED_BASE via NFS — we'd need to handle
+# them separately (different mount, manual SSH copy, etc.).
+echo ""
+echo "${C_CYAN}${C_BOLD}[+] Checking for paths outside $EXPECTED_BASE...${C_RESET}"
+
+OUTSIDE_PATHS=$(grep -v "^$EXPECTED_BASE" "$PATHS_FILE" || true)
+
+if [ -z "$OUTSIDE_PATHS" ]; then
+    echo "${C_GREEN}✓ All $TOTAL paths are inside $EXPECTED_BASE — good to go.${C_RESET}"
+else
+    OUTSIDE_COUNT=$(echo "$OUTSIDE_PATHS" | wc -l)
+    echo "${C_YELLOW}⚠ WARNING: $OUTSIDE_COUNT paths are outside $EXPECTED_BASE:${C_RESET}"
+    echo ""
+    echo "$OUTSIDE_PATHS"
+    echo ""
+    echo "${C_YELLOW}These won't be accessible via the standard NFS mount.${C_RESET}"
+fi
+
+
+# Ask the user whether to proceed with the copy.
+echo ""
+echo "${C_CYAN}${C_BOLD}[+] Ready to copy photos:${C_RESET}"
+echo "  ${C_BOLD}Source mount${C_RESET} : $LOCAL_MOUNT  ${C_DIM}(i.e. $EXPECTED_BASE on the NAS)${C_RESET}"
+echo "  ${C_BOLD}Destination${C_RESET}  : $OUTPUT_DIR  ${C_DIM}(flat, no subfolders)${C_RESET}"
+echo "  ${C_BOLD}Photos${C_RESET}       : $TOTAL"
+echo ""
+read -p "${C_BOLD}Press ENTER to continue, or Ctrl+C to abort...${C_RESET} " _
+
+# === MOUNT CHECK ===
+# We can't copy anything if $LOCAL_MOUNT isn't actually serving the NAS
+# share. mountpoint(1) returns 0 only when the path is a mount point.
+echo ""
+if mountpoint -q "$LOCAL_MOUNT"; then
+    echo "${C_GREEN}✓ $LOCAL_MOUNT is mounted — proceeding.${C_RESET}"
+    echo ""
+else
+    echo "${C_YELLOW}⚠ $LOCAL_MOUNT is NOT mounted.${C_RESET}"
+    read -p "${C_BOLD}Mount $NFS_SOURCE → $LOCAL_MOUNT (read-only) now? [y/N]${C_RESET} " ANSWER
+    case "$ANSWER" in
+        y|Y|yes|YES)
+            sudo mount -t nfs -o ro "$NFS_SOURCE" "$LOCAL_MOUNT"
+            echo "${C_GREEN}✓ Mounted.${C_RESET}"
+            echo ""
+            ;;
+        *)
+            echo "${C_RED}✗ Aborting — can't copy without the mount.${C_RESET}" >&2
+            exit 1
+            ;;
+    esac
+fi
+
+# Brief pause so the user actually sees the mount confirmation before
+# the screen starts filling with copy progress.
+sleep 0.8
+
+# Make sure the shared downloads/ container exists. Per-person folder
+# below it gets wiped fresh each run to avoid mixing runs.
+mkdir -p "$DOWNLOADS_DIR"
+if [ -d "$OUTPUT_DIR" ]; then
+    echo "${C_YELLOW}⚠ Removing existing $OUTPUT_DIR${C_RESET}"
+    rm -rf "$OUTPUT_DIR"
+fi
+
+mkdir -p "$OUTPUT_DIR"
+
+# Copy each file, flattened into $OUTPUT_DIR.
+# When two photos in different folders share the same filename
+# (common with IMG_0001.jpg etc.), append a counter to avoid overwriting.
+#
+# Output strategy:
+#   - Per-file progress is updated IN-PLACE on one line.
+#   - When a copy fails, a second IN-PLACE line below shows the running
+#     failure count + last-failed filename (so a hundred failures in a
+#     bad subfolder don't flood the terminal, but they stay visible).
+#   - Collisions are emitted as PERSISTENT lines that scroll above the
+#     in-place block — rare enough not to spam.
+COPIED=0
+SKIPPED=0
+COLLISIONS=0
+PROCESSED=0
+# FAILED and LAST_FAILED are declared in the helpers block since the
+# in-place renderer reads them.
+
+# Wipe any previous failure log; we'll rebuild it as failures happen.
+> "$FAILED_LOG"
+while IFS= read -r filepath; do
+    PROCESSED=$((PROCESSED + 1))
+
+    # Skip paths outside the expected base (already warned above).
+    case "$filepath" in
+        "$EXPECTED_BASE"/*) ;;
+        *) SKIPPED=$((SKIPPED + 1)); continue ;;
+    esac
+
+    # Strip the NAS base prefix to get the relative path,
+    # then translate to local mount.
+    rel_path="${filepath#$EXPECTED_BASE/}"
+    src="$LOCAL_MOUNT/$rel_path"
+
+    # Flatten: just use the filename, ignore the directory structure.
+    filename=$(basename "$src")
+    dest="$OUTPUT_DIR/$filename"
+
+    # If a file with the same name already exists, prefix with a counter
+    # to avoid silently overwriting (different photos can share names
+    # across folders, e.g. IMG_0001.jpg in multiple events).
+    if [ -e "$dest" ]; then
+        COLLISIONS=$((COLLISIONS + 1))
+        base="${filename%.*}"
+        ext="${filename##*.}"
+        dest="$OUTPUT_DIR/${base}_${COLLISIONS}.${ext}"
+        say_over "${C_YELLOW}⚠ Collision: $filename → $(basename "$dest")${C_RESET}"
+    fi
+
+    # In-place progress: [N/T] (PCT%) <filename>. Truncated to terminal
+    # width minus a small margin so it never wraps and breaks the \r.
+    PCT=$((PROCESSED * 100 / TOTAL))
+    progress="[$PROCESSED/$TOTAL] (${PCT}%) $filename"
+    if [ "${#progress}" -gt "$((TERM_COLS - 2))" ]; then
+        progress="${progress:0:$((TERM_COLS - 5))}..."
+    fi
+    in_place "${C_BLUE}${progress}${C_RESET}"
+
+    # Capture stderr from cp so we can write the actual reason to the
+    # failure log instead of throwing it away.
+    if cp_err=$(cp "$src" "$dest" 2>&1); then
+        COPIED=$((COPIED + 1))
+    else
+        FAILED=$((FAILED + 1))
+        LAST_FAILED="$filename"
+        printf '%s\n  %s\n' "$src" "$cp_err" >> "$FAILED_LOG"
+        # Re-render so the failure counter line appears/updates immediately.
+        in_place "${C_BLUE}${progress}${C_RESET}"
+    fi
+done < "$PATHS_FILE"
+
+# Drop the cursor off the in-place block before we print the summary.
+finish_in_place
+
+# Clean up the temporary paths file now that we're done with it.
+rm -f "$PATHS_FILE"
+
+echo ""
+echo "${C_GREEN}${C_BOLD}✓ Copy complete:${C_RESET} $COPIED copied, $COLLISIONS renamed"
+# Pull failed/skipped onto their own bold lines when nonzero so the
+# user actually notices them — they get drowned out on the main line.
+if [ "$FAILED" -gt 0 ]; then
+    echo "${C_RED}${C_BOLD}✗ $FAILED failed to copy${C_RESET} ${C_DIM}— see $FAILED_LOG for details${C_RESET}"
+else
+    # No failures → don't leave an empty log file behind.
+    rm -f "$FAILED_LOG"
+fi
+if [ "$SKIPPED" -gt 0 ]; then
+    echo "${C_YELLOW}${C_BOLD}⚠ $SKIPPED skipped${C_RESET} ${C_DIM}(paths outside $EXPECTED_BASE)${C_RESET}"
+fi
+echo "${C_CYAN}Files are in: $OUTPUT_DIR${C_RESET}"
